@@ -88,6 +88,13 @@ function runPowerShell(script, args) {
   return r.status ?? 1;
 }
 
+function runNode(script, args) {
+  const r = spawnSync(process.execPath, [script, ...args], {
+    cwd: ROOT, stdio: "inherit", windowsHide: true,
+  });
+  return r.status ?? 1;
+}
+
 function readPid() {
   try {
     const n = Number.parseInt(fs.readFileSync(paths.panelPid, "utf8").trim(), 10);
@@ -268,7 +275,7 @@ async function menu() {
       else if (k === "3") { await stopPanel(); stopBridge(); await stopQoder(); await showStatus(); }
       else if (k === "4") await showStatus();
       else if (k === "5") showLogs();
-      else if (k === "6") runPowerShell(paths.doctor, ["--port", String(opt.port), "--upstream-kind", opt.upstream]);
+      else if (k === "6") runNode(paths.doctor, ["--port", String(opt.port), "--upstream-kind", opt.upstream]);
       else console.log("无效输入");
     }
   } finally { rl.close(); }
@@ -284,7 +291,7 @@ switch (command) {
   case "qoder-stop": await stopQoder(); await showStatus(); break;
   case "status": await showStatus(); break;
   case "logs": showLogs(); break;
-  case "doctor": runPowerShell(paths.doctor, ["--port", String(opt.port), "--upstream-kind", opt.upstream]); break;
+  case "doctor": runNode(paths.doctor, ["--port", String(opt.port), "--upstream-kind", opt.upstream]); break;
   default:
     console.log("未知命令：" + command);
     console.log("可用：start | stop | restart | status | panel | logs | doctor");

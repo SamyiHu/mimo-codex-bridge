@@ -584,3 +584,85 @@ test("流式转换：上游 usage 优先于估算", () => {
   assert.equal(messageDelta.data.usage.output_tokens, 22);
   assert.equal(translator.usageEstimated(), false);
 });
+
+test("toAnthropicMessage: 上游缺失 usage 时估算文本与 tool_use 的 output_tokens", () => {
+  const textMsg = toAnthropicMessage(
+    {
+      model: "m",
+      choices: [
+        {
+          message: { role: "assistant", content: "Hello world from Anthropic bridge" },
+          finish_reason: "stop",
+        },
+      ],
+    },
+    { model: "m" },
+    { estimatedInputTokens: 12, estimateMissingUsage: true },
+  );
+  assert.equal(textMsg.usage.input_tokens, 12);
+  assert.ok(textMsg.usage.output_tokens > 0, "文本输出应估算为正整数");
+
+  const toolMsg = toAnthropicMessage(
+    {
+      model: "m",
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                function: { name: "read_file", arguments: '{"path":"README.md"}' },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    },
+    { model: "m" },
+    { estimatedInputTokens: 15, estimateMissingUsage: true },
+  );
+  assert.equal(toolMsg.usage.input_tokens, 15);
+  assert.ok(toolMsg.usage.output_tokens > 0, "tool_use 输出应估算为正整数");
+});
+
+test("流式转换：上游缺失 usage 时 end() 估算文本与工具输出且 currentMessage 保留文本", () => {
+  const textTranslator = createAnthropicStreamTranslator(
+    { model: "m" },
+    { estimatedInputTokens: 20, estimateMissingUsage: true },
+  );
+  textTranslator.start();
+  textTranslator.push({ choices: [{ delta: { content: "Streaming reply " } }] });
+  textTranslator.push({ choices: [{ delta: { content: "with tokens" }, finish_reason: "stop" }] });
+  const textEvents = parseSseEvents(textTranslator.end());
+  const textDelta = textEvents.find((e) => e.event === "message_delta");
+  assert.ok(textDelta.data.usage.output_tokens > 0, "流式纯文本应估算 output_tokens");
+  assert.equal(textTranslator.usageEstimated(), true);
+  assert.equal(
+    textTranslator.currentMessage().content[0].text,
+    "Streaming reply with tokens",
+  );
+
+  const toolTranslator = createAnthropicStreamTranslator(
+    { model: "m" },
+    { estimatedInputTokens: 30, estimateMissingUsage: true },
+  );
+  toolTranslator.start();
+  toolTranslator.push({
+    choices: [
+      {
+        delta: {
+          tool_calls: [
+            { index: 0, id: "call_t", function: { name: "run_cmd", arguments: '{"cmd":"ls"}' } },
+          ],
+        },
+      },
+    ],
+  });
+  toolTranslator.push({ choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+  const toolEvents = parseSseEvents(toolTranslator.end());
+  const toolDelta = toolEvents.find((e) => e.event === "message_delta");
+  assert.ok(toolDelta.data.usage.output_tokens > 0, "流式工具调用应估算 output_tokens");
+});

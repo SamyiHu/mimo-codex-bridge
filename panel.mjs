@@ -19,7 +19,29 @@ const workbuddyKeyFile = path.join(DIR, "workbuddy-api-key.txt");
 const tokenFile = path.join(DIR, "token.txt");
 const settingsFile = path.join(DIR, "panel-settings.json");
 const PANEL_STARTED_AT = Date.now();
-const UI_FILES = ["panel.mjs"];
+const UI_FILES = ["panel.mjs", "panel-plugins"];
+const PANEL_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(DIR, "package.json"), "utf8")).version || "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+const PANEL_ALLOW_ANY_HOST = process.env.PANEL_ALLOW_ANY_HOST === "1";
+const PANEL_ALLOWED_HOSTS = new Set(
+  (process.env.PANEL_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean)
+    .concat([
+      `127.0.0.1:${PORT}`,
+      `localhost:${PORT}`,
+      `[::1]:${PORT}`,
+      "127.0.0.1",
+      "localhost",
+      "[::1]",
+    ]),
+);
 const historyFile = path.join(DIR, "panel-history.json");
 const registryFile = path.join(DIR, "upstreams.json");
 const registryLocalFile = path.join(DIR, "upstreams.local.json");
@@ -925,7 +947,7 @@ function buildHtml(pluginCards) {
     .replace("{{CSS}}", () => readUi("app.css"))
     .replace("{{JS}}", () => readUi("app.js"))
     .replace("{{PLUGIN_CARDS}}", () => pluginCards)
-    .replace(/\{\{VERSION\}\}/g, () => "2.9")
+    .replace(/\{\{VERSION\}\}/g, () => PANEL_VERSION)
     .replace(/\{\{BRIDGE_PORT\}\}/g, () => String(BRIDGE_PORT))
     .replace(/\{\{PANEL_PORT\}\}/g, () => String(PORT));
 }
@@ -996,6 +1018,31 @@ function json(res, code, payload) {
 }
 
 const server = http.createServer(async (req, res) => {
+  const hostHeader = String(req.headers.host || "").trim().toLowerCase();
+  if (!PANEL_ALLOW_ANY_HOST && !PANEL_ALLOWED_HOSTS.has(hostHeader)) {
+    return json(res, 403, {
+      ok: false,
+      error: "forbidden host header; panel only accepts loopback requests",
+    });
+  }
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method || "")) {
+    const fetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (fetchSite === "cross-site") {
+      return json(res, 403, { ok: false, error: "forbidden cross-origin request" });
+    }
+    const origin = String(req.headers.origin || "").trim();
+    if (origin) {
+      let originHost = "";
+      try {
+        originHost = new URL(origin).host.toLowerCase();
+      } catch {
+        originHost = "";
+      }
+      if (!originHost || (!PANEL_ALLOW_ANY_HOST && !PANEL_ALLOWED_HOSTS.has(originHost))) {
+        return json(res, 403, { ok: false, error: "forbidden cross-origin request" });
+      }
+    }
+  }
   const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
 
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -1108,6 +1155,9 @@ const server = http.createServer(async (req, res) => {
     } catch {
       /* ignore */
     }
+    const apiKeyMasked = key
+      ? (key.length > 10 ? key.slice(0, 4) + "…" + key.slice(-4) : "***")
+      : "";
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(
       JSON.stringify({
@@ -1119,9 +1169,9 @@ const server = http.createServer(async (req, res) => {
         gatewayExe: GATEWAY_EXE,
         gatewayConfig: GATEWAY_CONFIG,
         gatewayExeExists: fs.existsSync(GATEWAY_EXE),
-        apiKey: key,
         apiKeySet: Boolean(key),
-        gatewayApiKey,
+        apiKeyMasked,
+        gatewayApiKeySet: Boolean(gatewayApiKey),
         gatewayApiKeyMatch: Boolean(key) && key === gatewayApiKey,
         keyFile: workbuddyKeyFile,
         bridgeSecretSet: Boolean(readText(secretFile)),
@@ -1163,7 +1213,7 @@ const server = http.createServer(async (req, res) => {
           } catch {
             /* gateway config optional */
           }
-        } else {
+        } else if (!readText(workbuddyKeyFile)) {
           return json(res, 400, { ok: false, error: "API key 不能为空" });
         }
       }

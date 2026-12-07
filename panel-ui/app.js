@@ -1433,7 +1433,7 @@
       { id: "cfgTraeUrl", label: "Trae 网关地址", value: c.traeUrl, ph: "http://127.0.0.1:7864" },
       { id: "cfgDir", label: "工作目录", value: c.gatewayDir, ph: "C:\\Users\\你\\.workbuddy2api" },
       { id: "cfgTraeDir", label: "Trae 网关目录", value: c.traeDir, ph: "C:\\Users\\你\\.trae2api" },
-      { id: "cfgKey", label: "API Key", value: c.apiKey, ph: "workbuddy2api 的 api_key", type: "password", wide: true },
+      { id: "cfgKey", label: "API Key", value: "", ph: c.apiKeySet ? "已配置（" + (c.apiKeyMasked || "***") + "），留空保持不变" : "workbuddy2api 的 api_key", type: "password", wide: true },
     ];
     const form = fields.map((f) => `
       <label class="${f.wide ? "wide" : ""}">
@@ -1444,7 +1444,7 @@
     const bits = [];
     if (c.gatewayExeExists != null) bits.push(c.gatewayExeExists ? "网关可执行文件已找到" : "网关可执行文件缺失");
     if (c.apiKeySet != null) bits.push(c.apiKeySet ? "API Key 已配置" : "API Key 未配置");
-    if (c.gatewayApiKey) bits.push(c.gatewayApiKeyMatch ? "与网关 config.json 一致" : "与网关 config.json 不一致");
+    if (c.gatewayApiKeySet) bits.push(c.gatewayApiKeyMatch ? "与网关 config.json 一致" : "与网关 config.json 不一致");
     if (c.bridgeSecretSet != null) bits.push(c.bridgeSecretSet ? "bridge-secret 已配置" : "bridge-secret 缺失");
 
     return card("WorkBuddy / Trae 网关", "面板与 bridge 共用这份配置",
@@ -1632,8 +1632,10 @@
     if (name === "bridgeRestart") return void act("重启 bridge", () => post("/api/bridge", { action: "restart" }));
     if (name === "saveConfig") {
       const body = {};
-      const map = [["cfgUrl", "workbuddyUrl"], ["cfgDir", "gatewayDir"], ["cfgKey", "apiKey"], ["cfgTraeUrl", "traeUrl"], ["cfgTraeDir", "traeDir"]];
+      const map = [["cfgUrl", "workbuddyUrl"], ["cfgDir", "gatewayDir"], ["cfgTraeUrl", "traeUrl"], ["cfgTraeDir", "traeDir"]];
       for (const [id, key] of map) body[key] = $("#" + id)?.value.trim() || "";
+      const apiKeyVal = $("#cfgKey")?.value.trim() || "";
+      if (apiKeyVal) body.apiKey = apiKeyVal;
       return void act("保存配置", () => post("/api/config", body));
     }
     if (name === "reloadConfig") {

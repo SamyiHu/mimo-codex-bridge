@@ -5,7 +5,7 @@
  * 覆盖：文本、图片、tool_use / tool_result、流式 SSE、usage 估算兜底。
  */
 import { StringDecoder } from "node:string_decoder";
-import { estimateResponsesOutputTokens, hasRealUsage } from "./token-estimate.mjs";
+import { estimateChatResponseTokens, estimateTextTokens, hasRealUsage } from "./token-estimate.mjs";
 
 const uid = (prefix) =>
   prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-6);
@@ -549,7 +549,7 @@ export function toAnthropicMessage(chatResponse, request = {}, options = {}) {
     completion_tokens: outputTokens,
     total_tokens: Number(usage.total_tokens ?? 0),
   })) {
-    finalOutputTokens = estimateResponsesOutputTokens(content);
+    finalOutputTokens = estimateChatResponseTokens(chatResponse);
   }
 
   // 缓存命中：OpenAI 风格 prompt_tokens_details.cached_tokens（trae2api p2 起
@@ -609,6 +609,7 @@ export function createAnthropicStreamTranslator(request = {}, options = {}) {
     contentIndex: -1,
     openBlock: null, // { kind: "text" | "tool", index, toolId?, name? }
     textOpened: false,
+    textBuffer: "",
     toolBlocks: new Map(), // key → { index, id, name, args }
     nextIndex: 0,
     usage: {
@@ -719,6 +720,7 @@ export function createAnthropicStreamTranslator(request = {}, options = {}) {
       const finish = choice.finish_reason;
 
       if (typeof delta.content === "string" && delta.content) {
+        state.textBuffer += delta.content;
         openTextBlock();
         events.push(
           anthropicEvent("content_block_delta", {
@@ -788,12 +790,11 @@ export function createAnthropicStreamTranslator(request = {}, options = {}) {
       closeOpenBlock();
 
       if (!state.sawUsage && options.estimateMissingUsage !== false) {
-        const outputText = [...state.toolBlocks.values()]
-          .map((entry) => entry.args)
-          .join("");
-        state.usage.output_tokens = estimateResponsesOutputTokens([
-          { type: "output_text", text: outputText },
-        ]) || state.usage.output_tokens;
+        let estimatedOutput = estimateTextTokens(state.textBuffer);
+        for (const entry of state.toolBlocks.values()) {
+          estimatedOutput += estimateTextTokens(entry.name) + estimateTextTokens(entry.args);
+        }
+        state.usage.output_tokens = estimatedOutput || state.usage.output_tokens;
       }
 
       if (!state.stopReason) {
@@ -853,8 +854,7 @@ export function createAnthropicStreamTranslator(request = {}, options = {}) {
     currentMessage() {
       const content = [];
       if (state.textOpened) {
-        // 流式过程未保留完整文本，仅在需要时由调用方从事件拼出。
-        content.push({ type: "text", text: "" });
+        content.push({ type: "text", text: state.textBuffer });
       }
       for (const entry of state.toolBlocks.values()) {
         content.push({

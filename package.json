@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node bridge.mjs",
     "panel": "node panel.mjs",
-    "check": "node --check bridge.mjs && node --check router.mjs && node --check upstream-registry.mjs && node --check bridge-routing.mjs && node --check quota-source.mjs && node --check hooks.mjs && node --check panel.mjs && node --check responses.mjs && node --check anthropic-messages.mjs && node --check runtime.mjs && node --check token-estimate.mjs && node --check mint-token.mjs && node --check doctor.mjs && node --check protocol-state.mjs",
+    "check": "node --check bridge.mjs && node --check router.mjs && node --check upstream-registry.mjs && node --check bridge-routing.mjs && node --check quota-source.mjs && node --check hooks.mjs && node --check panel.mjs && node --check responses.mjs && node --check anthropic-messages.mjs && node --check runtime.mjs && node --check token-estimate.mjs && node --check mint-token.mjs && node --check doctor.mjs && node --check protocol-state.mjs && node --check retry-policy.mjs && node --check api-keys.mjs && node --check secret-vault.mjs && node --check scheduler.mjs && node --check qoder-cosy.mjs && node --check qoder-upstream.mjs && node --check qoder-bridge.mjs && node --check scripts/mimo.mjs && node --check panel-plugins/qoder-accounts.mjs && node --check panel-plugins/trae-accounts.mjs && node --check panel-plugins/workbuddy-credits.mjs && node --check panel-plugins/workbuddy-tasks.mjs",
     "test": "node --test",
     "doctor": "node doctor.mjs",
     "test:live": "node live-checks/codex-tool.mjs",

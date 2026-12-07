@@ -359,11 +359,18 @@ export default {
       };
     }
 
+    function isValidUid(uid) {
+      const s = String(uid || "").trim();
+      return Boolean(s) && !s.includes("..") && /^[A-Za-z0-9._-]+$/.test(s);
+    }
+
     async function commitWorkbuddyCredential(cred, realm) {
+      const uid = String(cred?.uid || "").trim();
+      if (!isValidUid(uid)) throw new Error("无效 uid");
       const s = settings();
       const authDir = path.join(s.gatewayDir, "auths");
       fs.mkdirSync(authDir, { recursive: true });
-      const authFile = path.join(authDir, "workbuddy-" + cred.uid + ".json");
+      const authFile = path.join(authDir, "workbuddy-" + uid + ".json");
       const existed = fs.existsSync(authFile);
       const expiresAt = Math.floor(Date.now() / 1000) + Number(cred.expires_in || 0);
       fs.writeFileSync(

@@ -435,7 +435,16 @@ function noteUsage(usage, estimated = false) {
 // 当前这一跳是不是 MiMo：有路由就按路由选中的上游，没路由就退回启动参数。
 function isMimoUpstream() {
   const route = currentRoute();
-  return route ? route.kind === "mimo" : isMimoUpstream();
+  return route ? route.kind === "mimo" : UPSTREAM_KIND === "mimo";
+}
+
+function isTraeUpstream(upstream) {
+  return (
+    upstream?.capabilities?.enrichModels === "trae" ||
+    upstream?.id === "trae" ||
+    upstream?.upstreamId === "trae" ||
+    upstream?.kind === "trae"
+  );
 }
 
 const metrics = new MetricsRegistry({
@@ -893,7 +902,7 @@ function secretEquals(candidate, expected) {
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const apiKeyStore = new ApiKeyStore(path.join(DIR, "api-keys.json"));
 
-function isBridgeAuthorized(request) {
+function isBridgeAuthorized(request, { allowSubKey = true } = {}) {
   const authorization = request.headers.authorization || "";
   const bearer = authorization.startsWith("Bearer ")
     ? authorization.slice(7)
@@ -905,13 +914,13 @@ function isBridgeAuthorized(request) {
   ) {
     return true;
   }
+  if (!allowSubKey) return false;
   // ck_ 子 Key：记到请求上，供限额/白名单与记账使用
   const token = bearer || String(request.headers["x-api-key"] || "");
   if (!token) return false;
   const result = apiKeyStore.authenticate(token);
   if (result.ok && result.key) {
     request.__bridgeApiKey = result.key;
-    apiKeyStore.record(result.key);
     return true;
   }
   if (result.reason) request.__bridgeAuthError = result.reason;
@@ -1088,16 +1097,17 @@ function estimatedUsageFor(chatBody, chatPayload) {
 function applyEstimatedUsage(response, chatBody, chatPayload) {
   if (hasRealUsage(response.usage)) {
     metrics.observeUsage(response.usage);
-    return;
+    return false;
   }
   const estimated = estimatedUsageFor(chatBody, chatPayload);
   if (!estimated) {
     metrics.observeUsage(response.usage);
-    return;
+    return false;
   }
   response.usage = estimated;
   metrics.observeEstimatedUsage(estimated);
   debugLog({ event: "usage_estimated", ...estimated });
+  return true;
 }
 
 function parseJsonBody(raw) {
@@ -1159,6 +1169,7 @@ async function fetchUpstreamWithFailover({ urlFor, init, abortContext, requestId
       const requestInit = typeof init === "function" ? init(route) : init;
       response = await fetchUpstream(urlFor(route.base), requestInit, abortContext, requestId, accept);
     } catch (error) {
+      if (abortContext.signal.aborted) throw error;
       lastError = error;
       tried.push(route.upstreamId);
       routing.noteResult(route.upstreamId, { error });
@@ -1182,12 +1193,16 @@ async function fetchUpstreamWithFailover({ urlFor, init, abortContext, requestId
       try {
         bodySnippet = await response.clone().text();
       } catch { /* 忽略 */ }
+      const hasAlternative = (first.order || []).some((item) => {
+        const id = String(item?.id || "").split("::")[0];
+        return id && id !== route.upstreamId && !tried.includes(id);
+      });
       const decision = planRetry({
         status: response.status,
         body: bodySnippet.slice(0, 2000),
         attempt: sameRouteAttempts,
         maxAttempts: 3,
-        hasAlternative: true,
+        hasAlternative,
         retryAfterMs: parseRetryAfter(response.headers.get("retry-after")),
       });
       debugLog({
@@ -1740,6 +1755,23 @@ async function proxyAnthropicStream({
     watchdog.stop();
     parser.end();
     for (const evt of translator.end()) await anthropicSseWrite(res, evt);
+    const finalMsg = translator.currentMessage();
+    const totalTokens =
+      (finalMsg.usage?.input_tokens || 0) + (finalMsg.usage?.output_tokens || 0);
+    if (totalTokens > 0) {
+      const usageSummary = {
+        input_tokens: finalMsg.usage?.input_tokens || 0,
+        output_tokens: finalMsg.usage?.output_tokens || 0,
+        total_tokens: totalTokens,
+      };
+      if (translator.usageEstimated()) {
+        metrics.observeEstimatedUsage(usageSummary);
+        noteUsage(usageSummary, true);
+      } else {
+        metrics.observeUsage(usageSummary);
+        noteUsage(usageSummary, false);
+      }
+    }
     res.end();
   } catch (error) {
     watchdog.stop();
@@ -1911,7 +1943,7 @@ async function handleModelsListAll(req, res, requestId) {
         upstreamErrors.push({ upstream: upstream.id, error: "invalid upstream JSON" });
         continue;
       }
-      if (upstream.kind === "trae") enrichTraeModelsList(payload);
+      if (isTraeUpstream(upstream)) enrichTraeModelsList(payload);
       else if (upstream.id === "qoder") enrichQoderModelsList(payload);
       for (const item of payload.data) {
         const id = String(item?.id ?? "");
@@ -2013,9 +2045,11 @@ function decorateSseDataLine(line) {
 
 // 普通 /v1/chat/completions 的透传：流式/非流式两个形态都把 usage 里的
 // Anthropic 风格缓存字段换成 OpenAI 风格，客户端才能显示缓存命中。
-async function proxyChatUpstream({ req, res, upstream, requestId }) {
-  if (UPSTREAM_KIND !== "trae") {
-    return proxyPassThrough({ req, res, upstream, requestId });
+async function proxyChatUpstream({ req, res, upstream, requestId, chatBody = null, abortContext = null }) {
+  const route = currentRoute();
+  const isTrae = route?.upstreamId ? isTraeUpstream(route) : UPSTREAM_KIND === "trae";
+  if (!isTrae) {
+    return proxyPassThrough({ req, res, upstream, requestId, chatBody, abortContext });
   }
   const contentType =
     upstream.headers.get("content-type") || "application/json; charset=utf-8";
@@ -2028,9 +2062,27 @@ async function proxyChatUpstream({ req, res, upstream, requestId }) {
     });
     const upstreamRequestId = upstream.headers.get("x-request-id");
     if (upstreamRequestId) res.setHeader("X-Upstream-Request-ID", upstreamRequestId);
+    const watchdog = abortContext
+      ? createStreamWatchdog(abortContext, (kind, error) => {
+          debugLog({
+            requestId,
+            event: "stream_watchdog",
+            kind,
+            message: String(error?.message ?? error),
+          });
+          metrics.observeError(
+            kind === "first_token"
+              ? "upstream_first_token_timeout"
+              : "upstream_idle_timeout",
+          );
+          metrics.breaker.recordFailure();
+        })
+      : null;
+    watchdog?.start();
     let pending = "";
     try {
       for await (const chunk of upstream.body) {
+        watchdog?.touch();
         if (res.destroyed) break;
         pending += Buffer.from(chunk).toString("utf8");
         let newlineAt;
@@ -2042,6 +2094,7 @@ async function proxyChatUpstream({ req, res, upstream, requestId }) {
       }
       if (pending) res.write(decorateSseDataLine(pending));
     } finally {
+      watchdog?.stop();
       res.end();
     }
     return;
@@ -2062,11 +2115,11 @@ async function proxyChatUpstream({ req, res, upstream, requestId }) {
     payload.usage = decorateUpstreamUsage(payload.usage, { fillZero: true });
     noteUsage(payload.usage);
   } else if (TOKEN_ESTIMATE_ENABLED) {
-    const estimated = estimatedUsageFor(chatBodyForUsage || {}, payload);
+    const estimated = estimatedUsageFor(chatBody || {}, payload);
     if (estimated) {
       payload.usage = {
-        prompt_tokens: estimated.prompt_tokens,
-        completion_tokens: estimated.completion_tokens,
+        prompt_tokens: estimated.input_tokens,
+        completion_tokens: estimated.output_tokens,
         total_tokens: estimated.total_tokens,
       };
       metrics.observeEstimatedUsage(estimated);
@@ -2081,6 +2134,8 @@ async function proxyPassThrough({
   res,
   upstream,
   requestId,
+  chatBody = null,
+  abortContext = null,
 }) {
   const headers = {
     "Content-Type":
@@ -2110,10 +2165,10 @@ async function proxyPassThrough({
         noteUsage(payload.usage);
         metrics.observeUsage(payload.usage);
       } else if (payload && TOKEN_ESTIMATE_ENABLED) {
-        const estimated = estimatedUsageFor(chatBodyForUsage || {}, payload);
+        const estimated = estimatedUsageFor(chatBody || {}, payload);
         if (estimated) {
           metrics.observeEstimatedUsage(estimated);
-          noteUsage({ prompt_tokens: estimated.prompt_tokens, completion_tokens: estimated.completion_tokens, total_tokens: estimated.total_tokens }, true);
+          noteUsage({ prompt_tokens: estimated.input_tokens, completion_tokens: estimated.output_tokens, total_tokens: estimated.total_tokens }, true);
         }
       }
     } catch { /* 不是 JSON 就原样转发 */ }
@@ -2123,12 +2178,31 @@ async function proxyPassThrough({
   }
 
   res.writeHead(upstream.status, headers);
+  const watchdog = abortContext
+    ? createStreamWatchdog(abortContext, (kind, error) => {
+        debugLog({
+          requestId,
+          event: "stream_watchdog",
+          kind,
+          message: String(error?.message ?? error),
+        });
+        metrics.observeError(
+          kind === "first_token"
+            ? "upstream_first_token_timeout"
+            : "upstream_idle_timeout",
+        );
+        metrics.breaker.recordFailure();
+      })
+    : null;
+  watchdog?.start();
   try {
     for await (const chunk of upstream.body) {
+      watchdog?.touch();
       if (res.destroyed) break;
       res.write(Buffer.from(chunk));
     }
   } finally {
+    watchdog?.stop();
     res.end();
   }
 }
@@ -2170,7 +2244,7 @@ async function handleApiRequest(req, res, metricState = null) {
     req.method === "GET" &&
     (requestPath === "/status" || requestPath === "/metrics")
   ) {
-    if (!isBridgeAuthorized(req)) {
+    if (!isBridgeAuthorized(req, { allowSubKey: false })) {
       return sendError(
         res,
         401,
@@ -2264,6 +2338,13 @@ async function handleApiRequest(req, res, metricState = null) {
       : sendError(res, status, message, requestId, type);
 
   if (!isBridgeAuthorized(req)) {
+    if (req.__bridgeAuthError === "quota_exceeded") {
+      return fail(
+        429,
+        "API key daily quota exceeded",
+        anthropicApi ? "rate_limit_error" : "quota_exceeded",
+      );
+    }
     return fail(
       401,
       "missing or invalid bridge bearer token",
@@ -2503,6 +2584,34 @@ async function handleApiRequest(req, res, metricState = null) {
     });
   }
 
+  if (
+    (isResponses || isAnthropicMessages || requestPath === "/v1/chat/completions") &&
+    req.__bridgeApiKey
+  ) {
+    const resolvedUpstream = selected?.upstreamId || UPSTREAM_KIND;
+    const requestedModel = routeKey || body.model || "";
+    const allowed =
+      apiKeyStore.allows(req.__bridgeApiKey, {
+        model: requestedModel,
+        upstream: resolvedUpstream,
+      }) ||
+      (routeKey &&
+        body.model &&
+        routeKey !== body.model &&
+        apiKeyStore.allows(req.__bridgeApiKey, {
+          model: body.model,
+          upstream: resolvedUpstream,
+        }));
+    if (!allowed) {
+      return fail(
+        403,
+        `API key is not allowed to access model "${requestedModel}" on upstream "${resolvedUpstream}"`,
+        anthropicApi ? "permission_error" : "permission_denied",
+      );
+    }
+    apiKeyStore.record(req.__bridgeApiKey);
+  }
+
   // 请求钩子（hooks/before-request.mjs）：只允许改白名单字段，出错/超时一律跳过。
   if (body && typeof body === "object") {
     const patch = await hooks.beforeRequest({
@@ -2536,7 +2645,7 @@ async function handleApiRequest(req, res, metricState = null) {
         error?.type || "invalid_request_error",
       );
     }
-    if (!RAW_CHAT) normalizeModel(chatBody);
+    if (!RAW_CHAT && !routing.enabled) normalizeModel(chatBody);
     if (isMimoUpstream() && isAnthropicMessages && body.thinking?.type === "enabled") {
       chatBody.reasoning_effort = "high";
     }
@@ -2760,7 +2869,7 @@ async function handleApiRequest(req, res, metricState = null) {
           metrics.observeError(errorTypeFromStatus(upstream.status));
           if (isRetryableStatus(upstream.status)) {
             metrics.breaker.recordFailure();
-            if (attempt === 0) {
+            if (!selected && attempt === 0) {
               metrics.observeRetry();
               abortContext.dispose();
               abortContext = createAbortContext([
@@ -2828,10 +2937,10 @@ async function handleApiRequest(req, res, metricState = null) {
           response = rememberResponse(
             normalizeStructuredResponse(response, body),
           );
-          applyEstimatedUsage(response, chatBody, payload);
+          const wasEstimated = applyEstimatedUsage(response, chatBody, payload);
           // 估算器会改写 response.usage；同步到路由日志，否则用量页全是 0
           if (response.usage && response.usage.total_tokens) {
-            noteUsage(response.usage, !hasRealUsage(response.usage));
+            noteUsage(response.usage, wasEstimated);
           }
           metrics.observeFirstToken(
             metricState,
@@ -2845,7 +2954,7 @@ async function handleApiRequest(req, res, metricState = null) {
           metrics.observeError(errorTypeFromStatus(upstream.status));
           if (isRetryableStatus(upstream.status)) {
             metrics.breaker.recordFailure();
-            if (attempt === 0) {
+            if (!selected && attempt === 0) {
               metrics.observeRetry();
               abortContext.dispose();
               abortContext = createAbortContext([
@@ -2890,6 +2999,7 @@ async function handleApiRequest(req, res, metricState = null) {
               "api_error",
             );
           }
+          const realUsage = hasRealUsage(payload.usage);
           const message = toAnthropicMessage(payload, body, {
             estimateMissingUsage: TOKEN_ESTIMATE_ENABLED,
             estimatedInputTokens: TOKEN_ESTIMATE_ENABLED
@@ -2900,25 +3010,36 @@ async function handleApiRequest(req, res, metricState = null) {
             metricState,
             metricState ? Date.now() - metricState.startedAt : 0,
           );
-          if (message.usage?.total_tokens || message.usage?.output_tokens) {
+          const totalTokens =
+            (message.usage?.input_tokens || 0) +
+            (message.usage?.output_tokens || 0);
+          if (realUsage && totalTokens > 0) {
             metrics.observeUsage({
               input_tokens: message.usage.input_tokens || 0,
               output_tokens: message.usage.output_tokens || 0,
-              total_tokens:
-                (message.usage.input_tokens || 0) +
-                (message.usage.output_tokens || 0),
+              total_tokens: totalTokens,
             });
-            noteUsage(message.usage);
+            noteUsage(message.usage, false);
           } else if (TOKEN_ESTIMATE_ENABLED) {
-            const estimated = estimatedUsageFor(chatBody, message);
-            if (estimated) {
-              message.usage = {
-                input_tokens: estimated.prompt_tokens,
-                output_tokens: estimated.completion_tokens,
-                total_tokens: estimated.total_tokens,
+            if (totalTokens > 0) {
+              const estimatedSummary = {
+                input_tokens: message.usage.input_tokens || 0,
+                output_tokens: message.usage.output_tokens || 0,
+                total_tokens: totalTokens,
               };
-              metrics.observeEstimatedUsage(estimated);
-              noteUsage(message.usage, true);
+              metrics.observeEstimatedUsage(estimatedSummary);
+              noteUsage(estimatedSummary, true);
+            } else {
+              const estimated = estimatedUsageFor(chatBody, payload);
+              if (estimated) {
+                message.usage = {
+                  input_tokens: estimated.input_tokens,
+                  output_tokens: estimated.output_tokens,
+                  total_tokens: estimated.total_tokens,
+                };
+                metrics.observeEstimatedUsage(estimated);
+                noteUsage(message.usage, true);
+              }
             }
           }
           sendJson(res, 200, message, requestId);
@@ -2974,7 +3095,7 @@ async function handleApiRequest(req, res, metricState = null) {
           metrics.observeError(errorTypeFromStatus(upstream.status));
           if (isRetryableStatus(upstream.status)) {
             metrics.breaker.recordFailure();
-            if (attempt === 0) {
+            if (!selected && attempt === 0) {
               metrics.observeRetry();
               abortContext.dispose();
               abortContext = createAbortContext([
@@ -2987,7 +3108,7 @@ async function handleApiRequest(req, res, metricState = null) {
           abortContext.dispose();
           return sendError(res, upstream.status, message, requestId);
         }
-        await proxyChatUpstream({ req, res, upstream, requestId });
+        await proxyChatUpstream({ req, res, upstream, requestId, chatBody, abortContext });
       }
 
       abortContext.dispose();
@@ -3003,10 +3124,13 @@ async function handleApiRequest(req, res, metricState = null) {
       }
 
       metrics.observeError("upstream_transport");
-      if (attempt === 0) {
+      if (!selected && attempt === 0) {
         metrics.observeRetry();
         abortContext.dispose();
-        abortContext = createAbortContext(clientAbort.signal);
+        abortContext = createAbortContext([
+          clientAbort.signal,
+          cancellation.signal,
+        ]);
         continue;
       }
 
@@ -3174,9 +3298,9 @@ async function runBackgroundResponse(body, chatBody, requestId) {
     );
     response.id = queuedId;
     response.background = true;
-    applyEstimatedUsage(response, chatBody, payload);
+    const wasEstimated = applyEstimatedUsage(response, chatBody, payload);
     if (response.usage && response.usage.total_tokens) {
-      noteUsage(response.usage, !hasRealUsage(response.usage));
+      noteUsage(response.usage, wasEstimated);
     }
     rememberResponse(response);
   } catch (error) {

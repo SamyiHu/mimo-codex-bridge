@@ -38,8 +38,14 @@ function authDir() {
   return dir;
 }
 
+export function isValidUid(uid) {
+  const s = String(uid || "").trim();
+  return Boolean(s) && !s.includes("..") && /^[A-Za-z0-9._-]+$/.test(s);
+}
+
 function accountFile(uid) {
-  return path.join(authDir(), "qoder-" + uid + ".json");
+  if (!isValidUid(uid)) throw new Error("无效 uid");
+  return path.join(authDir(), "qoder-" + String(uid).trim() + ".json");
 }
 
 function loadAccounts() {
@@ -278,6 +284,7 @@ export default {
     registerRoute("POST", "/accounts/toggle", async (req, res, { json, readBody }) => {
       const body = await readBody(req);
       const uid = String(body.uid || "").trim();
+      if (!isValidUid(uid)) return json(res, 400, { ok: false, error: "无效 uid" });
       const file = accountFile(uid);
       if (!fs.existsSync(file)) return json(res, 200, { ok: false, error: "账号不存在" });
       const rec = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -289,6 +296,7 @@ export default {
     registerRoute("POST", "/accounts/delete", async (req, res, { json, readBody }) => {
       const body = await readBody(req);
       const uid = String(body.uid || "").trim();
+      if (!isValidUid(uid)) return json(res, 400, { ok: false, error: "无效 uid" });
       const file = accountFile(uid);
       if (!fs.existsSync(file)) return json(res, 200, { ok: false, error: "账号不存在" });
       fs.unlinkSync(file);

@@ -13,7 +13,7 @@
  *   - 每日签到（内置调度器，默认 09:10）
  *
  * 账号来源：%USERPROFILE%\.qoder2api\auths\qoder-<uid>.json（由面板「Qoder 账号」插件写入）
- * 鉴权：可选，qoder-api-key.txt 存在时要求 Bearer 匹配。
+ * 鉴权：可选，~/.qoder2api/api-key.txt 存在时要求 Bearer 匹配。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -30,6 +30,21 @@ const AUTH_DIR = path.join(HOME, ".qoder2api", "auths");
 const KEY_FILE = path.join(HOME, ".qoder2api", "api-key.txt");
 const STATE_FILE = path.join(HOME, ".qoder2api", "scheduler-state.json");
 const MODELS_FILE = path.join(HOME, ".qoder2api", "models.json");
+const QODER_ALLOW_ANY_HOST = process.env.QODER_ALLOW_ANY_HOST === "1";
+const QODER_ALLOWED_HOSTS = new Set(
+  (process.env.QODER_ALLOWED_HOSTS || "")
+    .split(",")
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean)
+    .concat([
+      `127.0.0.1:${PORT}`,
+      `localhost:${PORT}`,
+      `[::1]:${PORT}`,
+      "127.0.0.1",
+      "localhost",
+      "[::1]",
+    ]),
+);
 
 // 目录接口（GET，签名体必须为空；POST 会被拒）。只认账号 token，不需要本地装 Qoder 客户端。
 const CATALOG_URL = "https://gateway.qoder.com.cn/algo/api/v2/model/list";
@@ -404,6 +419,10 @@ async function qoderCheckin() {
 }
 
 const server = http.createServer((req, res) => {
+  const hostHeader = String(req.headers.host || "").trim().toLowerCase();
+  if (!QODER_ALLOW_ANY_HOST && !QODER_ALLOWED_HOSTS.has(hostHeader)) {
+    return sendJson(res, 403, { error: { message: "forbidden host header; sidecar only accepts loopback requests", type: "forbidden_host" } });
+  }
   const url = new URL(req.url || "/", "http://127.0.0.1");
   if (url.pathname === "/healthz") {
     const accounts = loadAccounts();
